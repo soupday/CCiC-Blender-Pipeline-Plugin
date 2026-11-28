@@ -75,6 +75,7 @@ Changelog
 - Fix to physics import.
 - Fix to LinkID not being fixed on export.
 - Re-enabled prop motion exports.
+- Updated DataLink sequence and pose for new prop structure.
 
 ### 2.4.4
 - Fix for errors due to API changes for Go-CC.
