@@ -631,7 +631,9 @@ def finalize_avatar_clip(avatar, clip):
         SC.BakeFkToIk(RTime.FromValue(0), True)
 
 
-def apply_pose(actor: LinkActor, time: RTime, pose_data, shape_data):
+def apply_pose(actor: LinkActor, time: RTime, pose_data, shape_data,
+               allow_scale=False,
+               transform_data=None):
     for obj_id, skin_def in actor.skin_objects.items():
         obj = skin_def["object"]
         SC = skin_def["SC"]
@@ -643,9 +645,15 @@ def apply_pose(actor: LinkActor, time: RTime, pose_data, shape_data):
     root_rot = RQuaternion(RVector4(0,0,0,1))
     root_tra = RVector3(0,0,0)
     root_sca = RVector3(1,1,1)
+    if transform_data:
+        root_tra: RVector3 = RVector3(transform_data[0], transform_data[1], transform_data[2])
+        root_rot: RQuaternion = RQuaternion(RVector4(transform_data[3], transform_data[4], transform_data[5], transform_data[6]))
+        #print(f"  -- {cc.dumps_vector3(root_tra)} {cc.dumps_quaternion(root_rot)} {cc.dumps_vector3(root_sca)}")
+        set_transform_control(time, actor.get_object(), root_tra, root_rot, root_sca)
+        root_sca: RVector3 = RVector3(transform_data[7], transform_data[8], transform_data[9])
     apply_world_fk_pose(actor, actor.skin_tree,
                         pose_data, shape_data,
-                        root_rot, root_tra, root_sca)
+                        root_rot, root_tra, root_sca, allow_scale=allow_scale)
 
     for obj_id, skin_def in actor.skin_objects.items():
         obj = skin_def["object"]
@@ -736,7 +744,8 @@ def apply_world_ik_pose(actor, SC: RISkeletonComponent, clip: RIClip, time: RTim
 
 def apply_world_fk_pose(actor: LinkActor, skin_tree_def: dict,
                         pose_data, shape_data,
-                        parent_world_rot, parent_world_tra, parent_world_sca):
+                        parent_world_rot, parent_world_tra, parent_world_sca,
+                        allow_scale=False):
 
     obj = skin_tree_def["object"]
     obj_def = actor.skin_objects[obj.GetID()]
@@ -756,7 +765,7 @@ def apply_world_fk_pose(actor: LinkActor, skin_tree_def: dict,
         return
 
     if bone_index > -1:
-
+        #print(f"posing bone_name: {bone_name} ({bone_id})")
         world_tra, world_rot, world_sca = fetch_pose_transform(pose_data, bone_index)
         t_pose_tra, t_pose_rot, t_pose_sca = fetch_pose_transform(actor.t_pose, bone_id)
         local_rot, local_tra, local_sca = calc_local(world_rot, world_tra, world_sca,
@@ -770,14 +779,17 @@ def apply_world_fk_pose(actor: LinkActor, skin_tree_def: dict,
         if SC and clip:
             set_bone_control(SC, clip, skin_bone, time, ec_rot,
                              t_pose_rot, t_pose_tra, t_pose_sca,
-                             local_rot, local_tra, local_sca)
+                             local_rot, local_tra, local_sca,
+                             allow_scale=allow_scale)
 
         for child_def in skin_tree_def["children"]:
             apply_world_fk_pose(actor, child_def,
                                 pose_data, shape_data,
-                                world_rot, world_tra, world_sca)
+                                world_rot, world_tra, world_sca,
+                                allow_scale=allow_scale)
     else:
 
+        #print(f"skipping: {bone_name} ({bone_id})")
         # don't follow twist or share bones
         if "Twist" in bone_name or "Share" in bone_name:
             return
@@ -789,7 +801,8 @@ def apply_world_fk_pose(actor: LinkActor, skin_tree_def: dict,
         for child_def in skin_tree_def["children"]:
             apply_world_fk_pose(actor, child_def,
                                 pose_data, shape_data,
-                                world_rot, world_tra, world_sca)
+                                world_rot, world_tra, world_sca,
+                                allow_scale=allow_scale)
 
 
 def calc_world(local_rot: RQuaternion, local_tra: RVector3, local_sca: RVector3,
@@ -802,10 +815,14 @@ def calc_world(local_rot: RQuaternion, local_tra: RVector3, local_sca: RVector3,
 
 def calc_local(world_rot: RQuaternion, world_tra: RVector3, world_sca: RVector3,
                parent_world_rot: RQuaternion, parent_world_tra: RVector3, parent_world_sca: RVector3):
+    #print(f"  world -- {cc.dumps_vector3(world_tra)} {cc.dumps_quaternion(world_rot)} {cc.dumps_vector3(world_sca)}")
+    #print(f"  parent -- {cc.dumps_vector3(parent_world_tra)} {cc.dumps_quaternion(parent_world_rot)} {cc.dumps_vector3(parent_world_sca)}")
     parent_world_rot_inv: RQuaternion = parent_world_rot.Conjugate()
     local_rot = parent_world_rot_inv.Multiply(world_rot)
-    local_tra = parent_world_rot_inv.MultiplyVector(world_tra - parent_world_tra) / world_sca
+    #local_tra = parent_world_rot_inv.MultiplyVector(world_tra - parent_world_tra) / world_sca
+    local_tra = parent_world_rot_inv.MultiplyVector(world_tra - parent_world_tra) / (world_sca/parent_world_sca)
     local_sca = world_sca
+    #print(f"  local -- {cc.dumps_vector3(local_tra)} {cc.dumps_quaternion(local_rot)} {cc.dumps_vector3(local_sca)}")
     return local_rot, local_tra, local_sca
 
 
@@ -824,12 +841,18 @@ def set_bone_transform(clip, bone, time,
 
 def set_bone_control(SC, clip, bone, time, ec_rot: RQuaternion,
                      t_pose_rot: RQuaternion, t_pose_tra: RVector3, t_pose_sca: RVector3,
-                     local_rot: RQuaternion, local_tra: RVector3, local_sca: RVector3):
+                     local_rot: RQuaternion, local_tra: RVector3, local_sca: RVector3,
+                     allow_scale=False):
     clip_bone_control: RControl = clip.GetControl("Layer", bone)
     if clip_bone_control:
+        #print(f"  -- {cc.dumps_vector3(local_tra)} {cc.dumps_quaternion(local_rot)} {cc.dumps_vector3(local_sca)}")
+        #print(f"  -- {cc.dumps_vector3(t_pose_tra)} {cc.dumps_quaternion(t_pose_rot)} {cc.dumps_vector3(t_pose_sca)}")
         # get local transform relative to T-pose
         # CC/iC doesn't support bone scaling in human animations? so use the t-pose scale
-        sca = t_pose_sca #local_sca / t_pose_sca
+        if allow_scale:
+            sca = local_sca / t_pose_sca
+        else:
+            sca = t_pose_sca
         tra = local_tra - t_pose_tra
         # counteract expression rotations
         exp_local_rot = local_rot.Multiply(ec_rot)
@@ -838,6 +861,7 @@ def set_bone_control(SC, clip, bone, time, ec_rot: RQuaternion,
         # apply to clip
         clip_data_block: RDataBlock = clip_bone_control.GetDataBlock()
         if clip_data_block:
+            #print(f"  -- {cc.dumps_vector3(tra)} {cc.dumps_quaternion(rot)} {cc.dumps_vector3(sca)}")
             set_control_data(SC, clip_data_block, time, rot, tra, sca)
 
 
@@ -945,6 +969,8 @@ def apply_transform(actor, scene_time, transform_data):
     loc: RVector3 = RVector3(transform_data[0], transform_data[1], transform_data[2])
     rot: RQuaternion = RQuaternion(RVector4(transform_data[3], transform_data[4], transform_data[5], transform_data[6]))
     sca: RVector3 = RVector3(transform_data[7], transform_data[8], transform_data[9])
+    sca = RVector3(1,1,1)
+    #print(f"  -- {cc.dumps_vector3(loc)} {cc.dumps_quaternion(rot)} {cc.dumps_vector3(sca)}")
     set_transform_control(scene_time, actor.object, loc, rot, sca)
 
 
@@ -2510,10 +2536,14 @@ class DataLink(QObject):
         return actors
 
     def get_active_actor(self):
-        avatar = cc.get_first_avatar()
-        if avatar:
-            actor = LinkActor(avatar)
-            return actor
+        actors = self.get_selected_actors()
+        if actors:
+            return actors[0]
+        if cc.is_cc():
+            avatar = cc.get_first_avatar()
+            if avatar:
+                actor = LinkActor(avatar)
+                return actor
         return None
 
     def get_sub_object_data(self, object: RIObject):
@@ -4078,10 +4108,12 @@ class DataLink(QObject):
         for actor_data in pose_frame_data["actors"]:
             actor: LinkActor = actor_data["actor"]
             T = actor.get_type()
+            print(T)
             if T == "AVATAR" or T == "PROP":
+                allow_scale = (T == "PROP")
                 actor.begin_editing()
-                apply_pose(actor, scene_time, actor_data["pose"], actor_data["shapes"])
-                apply_pose(actor, scene_time2, actor_data["pose"], actor_data["shapes"])
+                apply_pose(actor, scene_time, actor_data["pose"], actor_data["shapes"], allow_scale=allow_scale, transform_data=actor_data["transform"])
+                apply_pose(actor, scene_time2, actor_data["pose"], actor_data["shapes"], allow_scale=allow_scale, transform_data=actor_data["transform"])
                 apply_shapes(actor, scene_time, actor_data["pose"], actor_data["shapes"])
                 apply_shapes(actor, scene_time2, actor_data["pose"], actor_data["shapes"])
                 actor.end_editing(scene_time)
@@ -4172,7 +4204,8 @@ class DataLink(QObject):
             actor: LinkActor = actor_data["actor"]
             T = actor.get_type()
             if T == "AVATAR" or T == "PROP":
-                apply_pose(actor, scene_time, actor_data["pose"], actor_data["shapes"])
+                allow_scale = (T == "PROP")
+                apply_pose(actor, scene_time, actor_data["pose"], actor_data["shapes"], allow_scale=allow_scale, transform_data=actor_data["transform"])
                 apply_shapes(actor, scene_time, actor_data["pose"], actor_data["shapes"])
             elif T == "LIGHT":
                 apply_transform(actor, scene_time, actor_data["transform"])
